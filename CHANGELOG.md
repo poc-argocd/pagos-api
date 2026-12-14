@@ -3,6 +3,10 @@
 Editar este archivo (o `VERSION`) y fusionar a `main` genera un release nuevo:
 el CI construye una imagen con el SHA del commit y la promueve a dev sola.
 
+## 1.1.0 (commit F)
+
+- Escenario 2 (independencia): nuevo desarrollo que llega a dev mientras E sigue en qa, uat y prod.
+
 ## 1.0.5 (commit E)
 
 - Corrección definitiva del bug de C. Es la que se promueve a qa, uat y prod.
