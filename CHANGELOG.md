@@ -3,6 +3,10 @@
 Editar este archivo (o `VERSION`) y fusionar a `main` genera un release nuevo:
 el CI construye una imagen con el SHA del commit y la promueve a dev sola.
 
+## 1.0.4 (commit D)
+
+- QA encontró un bug en C: primer intento de corrección. Llega a dev y no se promueve.
+
 ## 1.0.3 (commit C)
 
 - Tercer commit de la iteración. Es el que se promoverá a qa.
