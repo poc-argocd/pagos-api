@@ -3,6 +3,10 @@
 Editar este archivo (o `VERSION`) y fusionar a `main` genera un release nuevo:
 el CI construye una imagen con el SHA del commit y la promueve a dev sola.
 
+## 1.0.2 (commit B)
+
+- Segundo commit de la iteración. Llega a dev y no se promueve.
+
 ## 1.0.1 (commit A)
 
 - F7 escenario 1: primer commit de la iteración. Llega a dev y no se promueve.
