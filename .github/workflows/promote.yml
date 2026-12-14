@@ -5,6 +5,7 @@
 #   3. abre (o actualiza) el PR "promote/pagos-api-<ambiente>",
 #   4. solo en dev lo fusiona de inmediato. En qa/uat/prod el PR espera la revisión del code owner.
 # El job corre en el GitHub Environment del ambiente: en qa/uat/prod espera la aprobación antes de empezar.
+# Lo llaman: ci.yml (solo dev, tras el build) y promover.yml (qa, uat, prod, manual).
 name: promote
 
 on:
@@ -14,8 +15,20 @@ on:
         description: dev, qa, uat o prod
         type: string
         required: true
+      origin:
+        description: De dónde viene el tag (build, dev, qa o uat); solo informativo para el PR
+        type: string
+        required: true
       tag:
         description: Tag de la imagen (SHA corto) ya publicada en GHCR
+        type: string
+        required: true
+      digest:
+        description: Digest de la imagen (sha256:...), para el PR
+        type: string
+        required: true
+      commit:
+        description: SHA completo del commit de pagos-api que generó la imagen
         type: string
         required: true
       auto-merge:
@@ -42,6 +55,9 @@ jobs:
       IMAGE: ghcr.io/poc-argocd/pagos-api
       ENVIRONMENT: ${{ inputs.environment }}
       TAG: ${{ inputs.tag }}
+      ORIGIN: ${{ inputs.origin }}
+      DIGEST: ${{ inputs.digest }}
+      COMMIT: ${{ inputs.commit }}
       AUTO_MERGE: ${{ inputs.auto-merge }}
       KUSTOMIZE_VERSION: v5.8.3
       KUSTOMIZE_SHA256: cb9e31198d3f63b44848bd0afc4c8efc56e6cfef9c93a4a39a211940e6decd61
@@ -90,7 +106,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           BOT_SLUG: ${{ steps.bot.outputs.app-slug }}
-          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ inputs.commit }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           BRANCH="promote/${APP}-${ENVIRONMENT}"
@@ -102,9 +118,9 @@ jobs:
           git commit -am "${APP}: promover ${TAG} a ${ENVIRONMENT}"
           git push --force origin "$BRANCH"
 
-          TITLE="${APP}: promover ${TAG} a ${ENVIRONMENT}"
-          BODY=$(printf 'Promoción automática de `%s:%s` a **%s**.\n\n- Commit de origen: %s\n- Ejecución del pipeline: %s\n\nSolo cambia el tag de imagen en `apps/%s/overlays/%s`. La imagen ya existe; no se reconstruye.' \
-            "$IMAGE" "$TAG" "$ENVIRONMENT" "$SOURCE_URL" "$RUN_URL" "$APP" "$ENVIRONMENT")
+          TITLE="${APP}: promover ${TAG} de ${ORIGIN} a ${ENVIRONMENT}"
+          BODY=$(printf 'Promoción de **%s → %s** de `%s:%s`.\n\n| | |\n|---|---|\n| Origen | %s |\n| Destino | %s |\n| Tag | `%s` |\n| Digest | `%s` |\n| Commit de pagos-api | %s |\n| Ejecución | %s |\n\nSolo cambia el tag de imagen en `apps/%s/overlays/%s`. La imagen ya existe en GHCR; no se reconstruye.' \
+            "$ORIGIN" "$ENVIRONMENT" "$IMAGE" "$TAG" "$ORIGIN" "$ENVIRONMENT" "$TAG" "$DIGEST" "$SOURCE_URL" "$RUN_URL" "$APP" "$ENVIRONMENT")
           PR=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
           if [ -z "$PR" ]; then
             gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY"

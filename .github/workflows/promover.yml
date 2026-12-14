@@ -1,0 +1,164 @@
+# El "botón" de promoción: Actions → promover → Run workflow. Manual, nunca automático.
+# Lleva a qa, uat o prod una imagen YA construida (no compila nada) y siempre desde el ambiente anterior:
+#   qa   <- el input "tag" (si lo das) o el tag que hoy está en overlays/dev
+#   uat  <- el tag que hoy está en overlays/qa   (el input "tag" está PROHIBIDO)
+#   prod <- el tag que hoy está en overlays/uat  (el input "tag" está PROHIBIDO)
+# Así no se puede saltar un ambiente ni llevar a prod algo distinto de lo que se probó en qa y uat.
+# 1. validar (sin aprobación): revisa las reglas, lee los tags de gitops-apps, comprueba que la imagen
+#    exista en GHCR y saca su digest. Todo queda en el resumen del run ANTES de que apruebes.
+# 2. promover: corre en el GitHub Environment del destino (espera tu aprobación) y llama a promote.yml,
+#    que abre el PR en gitops-apps SIN fusionarlo (lo fusiona el code owner).
+name: promover
+run-name: "promover a ${{ inputs.destino }}${{ inputs.tag != '' && format(' (tag {0})', inputs.tag) || '' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      destino:
+        description: Ambiente destino
+        type: choice
+        options: [qa, uat, prod]
+        required: true
+      tag:
+        description: "Solo para qa: tag (SHA corto) a promover. Vacío = el que está en dev. Con uat o prod debe ir vacío."
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# Una promoción a la vez por destino; la siguiente espera en cola.
+concurrency:
+  group: promover-${{ inputs.destino }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/poc-argocd/pagos-api
+
+jobs:
+  validar:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read # leer el manifiesto de la imagen en GHCR
+    outputs:
+      origen: ${{ steps.reglas.outputs.origen }}
+      tag: ${{ steps.tags.outputs.tag }}
+      digest: ${{ steps.imagen.outputs.digest }}
+      commit: ${{ steps.imagen.outputs.commit }}
+    env:
+      DESTINO: ${{ inputs.destino }}
+      TAG_INPUT: ${{ inputs.tag }}
+    steps:
+      - name: Reglas de los inputs
+        id: reglas
+        run: |
+          case "$DESTINO" in
+            qa)   ORIGEN=dev ;;
+            uat)  ORIGEN=qa ;;
+            prod) ORIGEN=uat ;;
+            *) echo "::error title=Destino inválido::'$DESTINO' no es qa, uat ni prod."; exit 1 ;;
+          esac
+          if [ -n "$TAG_INPUT" ] && [ "$DESTINO" != "qa" ]; then
+            echo "::error title=Tag no permitido::A ${DESTINO} solo se promueve lo que hoy está en ${ORIGEN}. El input 'tag' solo vale para qa: déjalo vacío."
+            exit 1
+          fi
+          if [ -n "$TAG_INPUT" ] && ! [[ "$TAG_INPUT" =~ ^[0-9a-f]{7}$ ]]; then
+            echo "::error title=Tag con formato inválido::'$TAG_INPUT' debe ser un SHA corto de 7 caracteres (ej. 619069f)."
+            exit 1
+          fi
+          [ -n "$TAG_INPUT" ] && ORIGEN="tag manual"
+          echo "origen=$ORIGEN" >> "$GITHUB_OUTPUT"
+
+      # gitops-apps es público: se lee sin el token del bot.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: poc-argocd/gitops-apps
+          ref: main
+          path: gitops-apps
+          persist-credentials: false
+
+      - name: Leer tags de gitops-apps (origen y destino)
+        id: tags
+        env:
+          ORIGEN: ${{ steps.reglas.outputs.origen }}
+        run: |
+          leer() { # ambiente campo
+            yq -r ".images[] | select(.name == \"app-image\") | .$2" "gitops-apps/apps/pagos-api/overlays/$1/kustomization.yaml"
+          }
+          ACTUAL=$(leer "$DESTINO" newTag)
+          if [ -n "$TAG_INPUT" ]; then
+            TAG="$TAG_INPUT"
+          else
+            FUENTE=$(case "$DESTINO" in qa) echo dev;; uat) echo qa;; prod) echo uat;; esac)
+            NAME=$(leer "$FUENTE" newName)
+            TAG=$(leer "$FUENTE" newTag)
+            if [ "$NAME" != "$IMAGE" ]; then
+              echo "::error title=Origen sin imagen de pagos-api::overlays/${FUENTE} usa ${NAME}:${TAG}; todavía no recibió ninguna imagen de ${IMAGE}."
+              exit 1
+            fi
+          fi
+          if [ "$TAG" = "$ACTUAL" ]; then
+            echo "::error title=Nada que promover::${DESTINO} ya tiene ${TAG}."
+            exit 1
+          fi
+          echo "Destino ${DESTINO}: hoy ${ACTUAL} -> pasará a ${TAG} (origen: ${ORIGEN})"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "actual=$ACTUAL" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Comprobar la imagen en GHCR y obtener su digest
+        id: imagen
+        env:
+          TAG: ${{ steps.tags.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest // empty' || true)
+          if [ -z "$DIGEST" ]; then
+            echo "::error title=La imagen no existe::${IMAGE}:${TAG} no está en GHCR (¿el build de ese commit terminó bien?)."
+            exit 1
+          fi
+          if ! COMMIT=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha); then
+            echo "::error title=Commit no encontrado::${TAG} no es un commit de ${GITHUB_REPOSITORY}."
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Resumen (revísalo antes de aprobar)
+        env:
+          ORIGEN: ${{ steps.reglas.outputs.origen }}
+          TAG: ${{ steps.tags.outputs.tag }}
+          ACTUAL: ${{ steps.tags.outputs.actual }}
+          DIGEST: ${{ steps.imagen.outputs.digest }}
+          COMMIT: ${{ steps.imagen.outputs.commit }}
+        run: |
+          {
+            echo "### Promoción propuesta: ${ORIGEN} → ${DESTINO}"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Imagen | \`${IMAGE}:${TAG}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Commit | ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${COMMIT} |"
+            echo "| ${DESTINO} hoy | \`${ACTUAL}\` |"
+            echo
+            echo "Al aprobar el environment **${DESTINO}**, el bot abre el PR en gitops-apps (sin fusionarlo)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  promover:
+    needs: validar
+    uses: ./.github/workflows/promote.yml
+    with:
+      environment: ${{ inputs.destino }}
+      origin: ${{ needs.validar.outputs.origen }}
+      tag: ${{ needs.validar.outputs.tag }}
+      digest: ${{ needs.validar.outputs.digest }}
+      commit: ${{ needs.validar.outputs.commit }}
+      auto-merge: false
+    secrets: inherit
