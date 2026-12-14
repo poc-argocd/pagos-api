@@ -1,0 +1,105 @@
+# Pipeline de pagos-api: "build once, promote".
+# 1. build: construye UNA sola imagen multi-arch (amd64 + arm64) con tag = SHA corto del commit y la sube a GHCR.
+# 2. dev -> qa -> uat -> prod: cada paso llama a promote.yml, que solo cambia el tag en el overlay de gitops-apps.
+#    No se vuelve a construir nada: la misma imagen (mismo digest) viaja por los 4 ambientes.
+#    qa, uat y prod usan GitHub Environments con reviewer: aprobar el job es el "botón" de promoción.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - README.md
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/poc-argocd/pagos-api
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write # subir la imagen a GHCR con el GITHUB_TOKEN
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Tag = SHA corto del commit
+        id: vars
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      # QEMU + buildx: el runner es x86 y los clusters de la laptop son arm64; se construyen ambas arquitecturas.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build y push (una sola vez)
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ steps.vars.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Resumen
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### Imagen construida"
+            echo "- \`${IMAGE}:${TAG}\`"
+            echo "- digest \`${DIGEST}\` (debe ser el mismo en los 4 clusters)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  dev:
+    needs: build
+    uses: ./.github/workflows/promote.yml
+    with:
+      environment: dev
+      tag: ${{ needs.build.outputs.tag }}
+      auto-merge: true
+    secrets: inherit
+
+  qa:
+    needs: [build, dev]
+    uses: ./.github/workflows/promote.yml
+    with:
+      environment: qa
+      tag: ${{ needs.build.outputs.tag }}
+      auto-merge: false
+    secrets: inherit
+
+  uat:
+    needs: [build, qa]
+    uses: ./.github/workflows/promote.yml
+    with:
+      environment: uat
+      tag: ${{ needs.build.outputs.tag }}
+      auto-merge: false
+    secrets: inherit
+
+  prod:
+    needs: [build, uat]
+    uses: ./.github/workflows/promote.yml
+    with:
+      environment: prod
+      tag: ${{ needs.build.outputs.tag }}
+      auto-merge: false
+    secrets: inherit

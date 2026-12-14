@@ -1,0 +1,8 @@
+# Changelog
+
+Editar este archivo (o `VERSION`) y fusionar a `main` genera un release nuevo:
+el CI construye una imagen con el SHA del commit y la promueve a dev sola.
+
+## 1.0.0
+
+- Primera versión: podinfo 6.17.0 empaquetado como pagos-api.

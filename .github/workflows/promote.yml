@@ -1,0 +1,125 @@
+# Workflow reutilizable: promueve una imagen YA construida a un ambiente. No construye nada.
+# Con un token de la GitHub App poc-argocd-bot (solo tiene acceso a gitops-apps):
+#   1. clona gitops-apps,
+#   2. kustomize edit set image en apps/pagos-api/overlays/<ambiente> (solo cambia el tag),
+#   3. abre (o actualiza) el PR "promote/pagos-api-<ambiente>",
+#   4. solo en dev lo fusiona de inmediato. En qa/uat/prod el PR espera la revisión del code owner.
+# El job corre en el GitHub Environment del ambiente: en qa/uat/prod espera la aprobación antes de empezar.
+name: promote
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: dev, qa, uat o prod
+        type: string
+        required: true
+      tag:
+        description: Tag de la imagen (SHA corto) ya publicada en GHCR
+        type: string
+        required: true
+      auto-merge:
+        description: Fusionar el PR sin esperar revisión (solo dev)
+        type: boolean
+        default: false
+    secrets:
+      BOT_APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    # Una promoción a la vez por ambiente; la siguiente espera en cola (no se cancela la que está corriendo).
+    concurrency:
+      group: promote-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      APP: pagos-api
+      IMAGE: ghcr.io/poc-argocd/pagos-api
+      ENVIRONMENT: ${{ inputs.environment }}
+      TAG: ${{ inputs.tag }}
+      AUTO_MERGE: ${{ inputs.auto-merge }}
+      KUSTOMIZE_VERSION: v5.8.3
+      KUSTOMIZE_SHA256: cb9e31198d3f63b44848bd0afc4c8efc56e6cfef9c93a4a39a211940e6decd61
+    steps:
+      - name: Token del bot (solo gitops-apps)
+        id: bot
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          owner: poc-argocd
+          repositories: gitops-apps
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: poc-argocd/gitops-apps
+          ref: main
+          token: ${{ steps.bot.outputs.token }}
+          path: gitops-apps
+
+      - name: Instalar kustomize (versión fija, checksum verificado)
+        run: |
+          curl -fsSLo /tmp/kustomize.tgz \
+            "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+          echo "${KUSTOMIZE_SHA256}  /tmp/kustomize.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/kustomize.tgz -C /usr/local/bin kustomize
+          kustomize version
+
+      - name: Cambiar el tag en el overlay
+        id: edit
+        working-directory: gitops-apps/apps/pagos-api/overlays/${{ inputs.environment }}
+        run: |
+          kustomize edit set image "app-image=${IMAGE}:${TAG}"
+          kustomize build . > /dev/null   # el overlay sigue siendo válido
+          if git diff --quiet; then
+            echo "El overlay de ${ENVIRONMENT} ya tiene ${TAG}; nada que promover."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git diff
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Abrir PR (y fusionarlo si es dev)
+        if: steps.edit.outputs.changed == 'true'
+        working-directory: gitops-apps
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          BOT_SLUG: ${{ steps.bot.outputs.app-slug }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          BRANCH="promote/${APP}-${ENVIRONMENT}"
+          BOT_ID=$(gh api "users/${BOT_SLUG}[bot]" --jq .id)
+          git config user.name "${BOT_SLUG}[bot]"
+          git config user.email "${BOT_ID}+${BOT_SLUG}[bot]@users.noreply.github.com"
+          # Rama fija por ambiente: una promoción nueva reemplaza a la anterior que no se fusionó.
+          git switch -c "$BRANCH"
+          git commit -am "${APP}: promover ${TAG} a ${ENVIRONMENT}"
+          git push --force origin "$BRANCH"
+
+          TITLE="${APP}: promover ${TAG} a ${ENVIRONMENT}"
+          BODY=$(printf 'Promoción automática de `%s:%s` a **%s**.\n\n- Commit de origen: %s\n- Ejecución del pipeline: %s\n\nSolo cambia el tag de imagen en `apps/%s/overlays/%s`. La imagen ya existe; no se reconstruye.' \
+            "$IMAGE" "$TAG" "$ENVIRONMENT" "$SOURCE_URL" "$RUN_URL" "$APP" "$ENVIRONMENT")
+          PR=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -z "$PR" ]; then
+            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY"
+          else
+            gh pr edit "$PR" --title "$TITLE" --body "$BODY"
+          fi
+
+          if [ "$AUTO_MERGE" = "true" ]; then
+            # GitHub tarda unos segundos en calcular si el PR es fusionable: hasta 5 intentos.
+            for i in 1 2 3 4 5; do
+              gh pr merge "$BRANCH" --squash --delete-branch && break
+              [ "$i" = 5 ] && exit 1
+              sleep 10
+            done
+            echo "### ${ENVIRONMENT}: ${TAG} fusionado; Argo CD lo aplica en ~1 min" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### ${ENVIRONMENT}: PR abierto con ${TAG}; espera la revisión del code owner" >> "$GITHUB_STEP_SUMMARY"
+          fi
