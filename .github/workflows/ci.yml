@@ -1,8 +1,8 @@
-# Pipeline de pagos-api: "build once, promote".
+# Pipeline de pagos-api: "build once, promote". Corre en cada push a main.
 # 1. build: construye UNA sola imagen multi-arch (amd64 + arm64) con tag = SHA corto del commit y la sube a GHCR.
-# 2. dev -> qa -> uat -> prod: cada paso llama a promote.yml, que solo cambia el tag en el overlay de gitops-apps.
-#    No se vuelve a construir nada: la misma imagen (mismo digest) viaja por los 4 ambientes.
-#    qa, uat y prod usan GitHub Environments con reviewer: aprobar el job es el "botón" de promoción.
+# 2. dev: llama a promote.yml, que cambia el tag en el overlay de dev de gitops-apps y fusiona el PR solo.
+# AHÍ TERMINA. No deja jobs esperando aprobación: cada commit llega a dev y nada más.
+# Pasar a qa, uat o prod es una decisión aparte: el workflow manual promover.yml (pestaña Actions).
 name: ci
 
 on:
@@ -66,6 +66,7 @@ jobs:
             echo "### Imagen construida"
             echo "- \`${IMAGE}:${TAG}\`"
             echo "- digest \`${DIGEST}\` (debe ser el mismo en los 4 clusters)"
+            echo "- Llega a dev solo. Para llevarla a qa: Actions → promover → destino qa (tag vacío = lo que está en dev, o este tag)."
           } >> "$GITHUB_STEP_SUMMARY"
 
   dev:
@@ -73,33 +74,10 @@ jobs:
     uses: ./.github/workflows/promote.yml
     with:
       environment: dev
+      origin: build
       tag: ${{ needs.build.outputs.tag }}
+      digest: ${{ needs.build.outputs.digest }}
+      commit: ${{ github.sha }}
       auto-merge: true
     secrets: inherit
 
-  qa:
-    needs: [build, dev]
-    uses: ./.github/workflows/promote.yml
-    with:
-      environment: qa
-      tag: ${{ needs.build.outputs.tag }}
-      auto-merge: false
-    secrets: inherit
-
-  uat:
-    needs: [build, qa]
-    uses: ./.github/workflows/promote.yml
-    with:
-      environment: uat
-      tag: ${{ needs.build.outputs.tag }}
-      auto-merge: false
-    secrets: inherit
-
-  prod:
-    needs: [build, uat]
-    uses: ./.github/workflows/promote.yml
-    with:
-      environment: prod
-      tag: ${{ needs.build.outputs.tag }}
-      auto-merge: false
-    secrets: inherit
